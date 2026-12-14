@@ -31,6 +31,14 @@ public class VersionCounter {
         return counter.get();
     }
 
+    /**
+     * Nâng bộ đếm lên ít nhất {@code version}.
+     * Dùng sau khi replay WAL để không cấp lại version đã có.
+     */
+    public void advanceTo(long version) {
+        counter.updateAndGet(current -> Math.max(current, version));
+    }
+
     public void reset() {
         counter.set(0);
     }

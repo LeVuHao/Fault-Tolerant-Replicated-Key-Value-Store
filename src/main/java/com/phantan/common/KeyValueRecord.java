@@ -15,6 +15,11 @@ import java.util.Objects;
  *            Được cấp phát bởi Primary Node để đảm bảo Total Ordering.
  * - timestamp: Thời điểm ghi (epoch milliseconds)
  * - isDeleted: Đánh dấu xóa (Tombstone pattern)
+ * - requestId: ID yêu cầu gốc của client (dùng để dedup khi retry, kể cả sau restart).
+ *              Field phụ, có thể null với bản ghi cũ/không có requestId.
+ * - epoch: Nhiệm kỳ (term) của primary đã cấp bản ghi (M4 - fencing).
+ *          Backup phải từ chối entry có epoch thấp hơn epoch nó đã biết.
+ *          Bản ghi cũ chưa có field này thì đọc ra 0 (tương thích ngược).
  */
 public class KeyValueRecord {
     private String key;
@@ -22,6 +27,8 @@ public class KeyValueRecord {
     private long version;
     private long timestamp;
     private boolean isDeleted;
+    private String requestId;
+    private long epoch;
 
     public KeyValueRecord() {
     }
@@ -31,11 +38,29 @@ public class KeyValueRecord {
     }
 
     public KeyValueRecord(String key, String value, long version, long timestamp, boolean isDeleted) {
+        this(key, value, version, timestamp, isDeleted, null);
+    }
+
+    /**
+     * Constructor đầy đủ, có {@code requestId} để dedup bền vững qua WAL.
+     */
+    public KeyValueRecord(String key, String value, long version, long timestamp,
+                          boolean isDeleted, String requestId) {
+        this(key, value, version, timestamp, isDeleted, requestId, 0L);
+    }
+
+    /**
+     * Constructor đầy đủ, có cả {@code epoch} (M4 - fencing).
+     */
+    public KeyValueRecord(String key, String value, long version, long timestamp,
+                          boolean isDeleted, String requestId, long epoch) {
         this.key = key;
         this.value = value;
         this.version = version;
         this.timestamp = timestamp;
         this.isDeleted = isDeleted;
+        this.requestId = requestId;
+        this.epoch = epoch;
     }
 
     public String getKey() {
@@ -78,6 +103,22 @@ public class KeyValueRecord {
         isDeleted = deleted;
     }
 
+    public String getRequestId() {
+        return requestId;
+    }
+
+    public void setRequestId(String requestId) {
+        this.requestId = requestId;
+    }
+
+    public long getEpoch() {
+        return epoch;
+    }
+
+    public void setEpoch(long epoch) {
+        this.epoch = epoch;
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;
@@ -86,18 +127,20 @@ public class KeyValueRecord {
         return version == that.version &&
                 timestamp == that.timestamp &&
                 isDeleted == that.isDeleted &&
+                epoch == that.epoch &&
                 Objects.equals(key, that.key) &&
-                Objects.equals(value, that.value);
+                Objects.equals(value, that.value) &&
+                Objects.equals(requestId, that.requestId);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(key, value, version, timestamp, isDeleted);
+        return Objects.hash(key, value, version, timestamp, isDeleted, requestId, epoch);
     }
 
     @Override
     public String toString() {
-        return String.format("KeyValueRecord{key='%s', value='%s', v=%d, deleted=%s, ts=%d}",
-                key, value, version, isDeleted, timestamp);
+        return String.format("KeyValueRecord{key='%s', value='%s', v=%d, deleted=%s, ts=%d, requestId='%s', epoch=%d}",
+                key, value, version, isDeleted, timestamp, requestId, epoch);
     }
 }
