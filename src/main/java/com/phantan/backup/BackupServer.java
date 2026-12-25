@@ -2,6 +2,7 @@ package com.phantan.backup;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.phantan.common.ConsoleColor;
 import com.phantan.common.KeyValueRecord;
 import com.phantan.common.NodeStatus;
 import com.sun.net.httpserver.HttpExchange;
@@ -24,7 +25,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * 2. Nhận các bản ghi từ luồng Replication của Primary (Sync hoặc Async).
  * 3. Phục vụ truy vấn đọc GET(key) kèm version cho Client.
  * 4. Tự động phục hồi trạng thái (Catch-Up Recovery) khi khởi động lại.
- * 5. Giả lập độ trễ mạng (Network Delay Simulation) để hỗ trợ kịch bản demo Read-Your-Writes của Bạn 3.
+ * 5. Giả lập độ trễ mạng (Network Delay Simulation) phục vụ kiểm thử Client-Centric Consistency (Read-Your-Writes).
+ * 6. Phát hiện khoảng trống dữ liệu trong luồng replication (Gap Detection).
  */
 public class BackupServer {
     private final String replicaId;
@@ -66,19 +68,21 @@ public class BackupServer {
         server.createContext("/api/admin/delay", new SetDelayHandler());
         server.createContext("/api/admin/clear", new ClearDataHandler());
         server.createContext("/api/admin/crash", new SimulateCrashHandler());
+        server.createContext("/api/admin/compact", new CompactWalHandler());
 
         server.start();
 
         printBanner();
 
-        // Tự động kích hoạt Catch-Up ngay khi khởi động lại để bù đắp dữ liệu bị lỡ (Catch-Up on Startup)
+        // Tự động kích hoạt Catch-Up ngay khi khởi động lại (Crash-Recovery on Rejoin)
         new Thread(() -> {
             try {
-                Thread.sleep(1000); // Cho server ổn định
-                System.out.println("[STARTUP-RECOVERY] Tu dong goi Primary de kiem tra catch-up...");
+                // Chờ HTTP server hoàn tất bind port trước khi mở kết nối Catch-Up tới Primary
+                Thread.sleep(1200);
+                System.out.printf(ConsoleColor.cyan("[STARTUP-RECOVERY] Node '%s' tu dong lien he Primary de kiem tra catch-up...%n"), replicaId);
                 catchUpEngine.performCatchUp();
             } catch (Exception e) {
-                System.err.println("[STARTUP-RECOVERY] Primary chua san sang: " + e.getMessage());
+                System.err.println(ConsoleColor.yellow("[STARTUP-RECOVERY] Primary chua san sang: " + e.getMessage()));
             }
         }, "AutoCatchUpThread-" + replicaId).start();
     }
@@ -87,25 +91,26 @@ public class BackupServer {
         if (server != null) {
             catchUpEngine.stop();
             server.stop(0);
-            System.out.printf("[BACKUP-%s] Server tai cong %d da dung.%n", replicaId, port);
+            System.out.printf(ConsoleColor.red("[BACKUP-%s] Server tai cong %d da dung.%n"), replicaId, port);
         }
     }
 
     private void printBanner() {
-        System.out.println("======================================================================");
-        System.out.printf("  [BACKUP NODE] %s DANG CHAY TAI PORT %d%n", replicaId.toUpperCase(), port);
-        System.out.printf("  - Thu muc luu tru dia: %s%n", localStorage.getDataDir());
-        System.out.printf("  - Primary Node URL    : %s%n", primaryUrl);
-        System.out.printf("  - Version hien co     : v%d%n", localStorage.getCurrentVersion());
+        System.out.println(ConsoleColor.green("======================================================================"));
+        System.out.printf(ConsoleColor.green("  [BACKUP NODE] %s DANG CHAY TAI PORT %d%n"), replicaId.toUpperCase(), port);
+        System.out.printf("  - Thu muc luu tru dia: %s%n", ConsoleColor.cyan(localStorage.getDataDir()));
+        System.out.printf("  - Primary Node URL    : %s%n", ConsoleColor.cyan(primaryUrl));
+        System.out.printf("  - Version hien co tren dia: %s%n", ConsoleColor.bold("v" + localStorage.getCurrentVersion()));
         System.out.printf("  - Tong so keys hien co: %d%n", localStorage.getActiveKeysCount());
-        System.out.println("  - Cac API ho tro:");
+        System.out.println("  - Cac API phan tan san sang:");
         System.out.printf("      GET  http://localhost:%d/api/get?key=...\n", port);
         System.out.printf("      POST http://localhost:%d/api/replicate\n", port);
         System.out.printf("      GET  http://localhost:%d/api/status\n", port);
         System.out.printf("      GET  http://localhost:%d/api/data\n", port);
         System.out.printf("      POST http://localhost:%d/api/catchup\n", port);
         System.out.printf("      POST http://localhost:%d/api/admin/delay?ms=3000\n", port);
-        System.out.println("======================================================================");
+        System.out.printf("      POST http://localhost:%d/api/admin/crash\n", port);
+        System.out.println(ConsoleColor.green("======================================================================"));
     }
 
     // ==========================================
@@ -129,7 +134,7 @@ public class BackupServer {
             long delay = simulatedDelayMs.get();
             if (delay > 0) {
                 try {
-                    System.out.printf("[%s-LAG] Dang gia lap do tre mang %d ms truoc khi tra ve...%n", replicaId, delay);
+                    System.out.printf(ConsoleColor.yellow("[%s-LAG] Dang gia lap do tre mang %d ms truoc khi tra ve...%n"), replicaId, delay);
                     Thread.sleep(delay);
                 } catch (InterruptedException ignored) {}
             }
@@ -201,8 +206,22 @@ public class BackupServer {
                 return;
             }
 
-            // Ghi bản sao bền vững vào đĩa
+            long prevVersion = localStorage.getCurrentVersion();
+
+            // Ghi bản sao bền vững vào đĩa (WAL + Atomic Snapshot) kèm kiểm tra thứ tự version
             boolean applied = localStorage.applyRecord(record);
+
+            // Gap Detection: phát hiện mất gói hoặc rớt nhịp trong luồng replication (vd: đang v5 nhận v8)
+            // -> kích hoạt Catch-Up bất đồng bộ để kéo lại các phiên bản bị khuyết (v6, v7)
+            if (record.getVersion() > prevVersion + 1) {
+                System.out.printf(ConsoleColor.yellow("[%s-GAP-DETECTED] Phat hien lo hong version! Hien tai v%d, nhan duoc v%d. Kich hoat Anti-Entropy Catch-Up ngam...%n"),
+                        replicaId, prevVersion, record.getVersion());
+                new Thread(() -> {
+                    try {
+                        catchUpEngine.performCatchUp();
+                    } catch (Exception ignored) {}
+                }, "GapCatchUpThread-" + replicaId).start();
+            }
 
             Map<String, Object> ack = new HashMap<>();
             ack.put("status", applied ? "ACK" : "SKIPPED_STALE");
@@ -210,7 +229,7 @@ public class BackupServer {
             ack.put("appliedVersion", record.getVersion());
             ack.put("currentLocalVersion", localStorage.getCurrentVersion());
 
-            System.out.printf("[%s-REPLICATION] Da nhan va ghi ban sao: key='%s', v=%d -> ACK Primary%n",
+            System.out.printf(ConsoleColor.cyan("[%s-REPLICATION] Da nhan va ghi ban sao: key='%s', v=%d -> ACK Primary%n"),
                     replicaId, record.getKey(), record.getVersion());
 
             sendResponse(exchange, 200, gson.toJson(ack));
@@ -313,7 +332,7 @@ public class BackupServer {
                 } catch (Exception ignored) {}
             }
             simulatedDelayMs.set(ms);
-            System.out.printf("[%s-ADMIN] Thiet lap simulatedDelayMs = %d ms%n", replicaId, ms);
+            System.out.printf(ConsoleColor.yellow("[%s-ADMIN] Thiet lap simulatedDelayMs = %d ms%n"), replicaId, ms);
 
             Map<String, Object> res = new HashMap<>();
             res.put("simulatedDelayMs", ms);
@@ -341,6 +360,19 @@ public class BackupServer {
     }
 
     /**
+     * POST /api/admin/compact
+     * Nén nhật ký WAL
+     */
+    private class CompactWalHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            addCorsHeaders(exchange);
+            localStorage.compactWal();
+            sendResponse(exchange, 200, "{\"status\": \"OK\", \"message\": \"Da compact WAL thanh cong\"}");
+        }
+    }
+
+    /**
      * POST /api/admin/crash
      * Giả lập sập server (Crash simulation) để phục vụ bài test demo
      */
@@ -349,7 +381,9 @@ public class BackupServer {
         public void handle(HttpExchange exchange) throws IOException {
             addCorsHeaders(exchange);
             sendResponse(exchange, 200, "{\"status\": \"CRASHED\", \"message\": \"Node dang tat dot ngot...\"}");
-            System.out.printf("[CRASH-SIMULATION] !!! NODE %s BI TAT DOT NGOT (CRASHED) !!!%n", replicaId);
+            System.out.println(ConsoleColor.red("======================================================================"));
+            System.out.printf(ConsoleColor.red("[CRASH-SIMULATION] !!! NODE %s BI TAT DOT NGOT (CRASHED / KILLED) !!!%n"), replicaId);
+            System.out.println(ConsoleColor.red("======================================================================"));
             new Thread(() -> {
                 try { Thread.sleep(300); } catch (Exception ignored) {}
                 stop();
@@ -441,7 +475,7 @@ public class BackupServer {
             server.start();
             System.out.println("Nhan Ctrl + C hoac kill tien trinh de thoat.");
         } catch (Exception e) {
-            System.err.println("Loi khoi dong BackupServer: " + e.getMessage());
+            System.err.println(ConsoleColor.red("Loi khoi dong BackupServer: " + e.getMessage()));
             e.printStackTrace();
         }
     }

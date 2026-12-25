@@ -3,6 +3,7 @@ package com.phantan.backup;
 import com.google.gson.Gson;
 import com.phantan.common.CatchUpRequest;
 import com.phantan.common.CatchUpResponse;
+import com.phantan.common.ConsoleColor;
 import com.phantan.common.KeyValueRecord;
 
 import java.io.BufferedReader;
@@ -27,6 +28,9 @@ import java.util.function.Consumer;
  * 2. Crash-Recovery via Log Replay (Tanenbaum Chapter 8 - Fault Tolerance):
  *    Node sau khi sống lại sẽ xác định checkpoint cục bộ (local version) và xin Primary
  *    danh sách Delta Updates để replay tuần tự vào kho dữ liệu.
+ * 3. Exponential Backoff Retry:
+ *    Cơ chế thử lại thông minh với độ trễ tăng theo hàm mũ (1s, 2s, 4s...) khi Primary đang bận
+ *    hoặc mạng chập chờn, chống gây quá tải cho cụm phân tán (Thundering Herd Problem).
  */
 public class CatchUpEngine {
     private final String replicaId;
@@ -59,27 +63,68 @@ public class CatchUpEngine {
     }
 
     /**
-     * Thực hiện quy trình Catch-Up với Primary Node (Trọng tâm Demo)
-     *
-     * Các bước thực hiện:
-     * 1. Đọc version cục bộ hiện có trên đĩa cứng (ví dụ v5).
-     * 2. Gửi CatchUpRequest đến Primary: "Tôi là replicaId, version của tôi là v5, hãy gửi bù từ v6 trở đi".
-     * 3. Nhận CatchUpResponse chứa danh sách Missing Records.
-     * 4. Replay các bản ghi vào LocalStorage và lưu đĩa.
-     * 5. Đổi trạng thái sang SYNCHRONIZED.
+     * Mặc định thực hiện Catch-Up với cơ chế Exponential Backoff (3 lần thử)
      */
     public synchronized boolean performCatchUp() {
-        long localVersion = localStorage.getCurrentVersion();
-        System.out.println("======================================================================");
-        System.out.printf("[CATCH-UP] [START] Node '%s' bat dau quy trinh Catch-up voi Primary (%s)%n",
-                replicaId, primaryUrl);
-        System.out.printf("[CATCH-UP] Trạng thái hiện tại trên đĩa cục bộ: version = v%d (Tổng keys: %d)%n",
-                localVersion, localStorage.getActiveKeysCount());
+        return performCatchUpWithRetry(3, 1000);
+    }
 
+    /**
+     * Thực hiện Catch-Up có cơ chế Retry & Exponential Backoff:
+     * Nếu Primary chưa sẵn sàng hoặc rớt mạng tạm thời, tự động thử lại sau delay * 2.
+     *
+     * @param maxRetries Số lần thử tối đa
+     * @param initialDelayMs Thời gian chờ ban đầu (ms)
+     */
+    public synchronized boolean performCatchUpWithRetry(int maxRetries, long initialDelayMs) {
+        // Thời gian chờ tăng theo lũy thừa của 2 (1s -> 2s -> 4s...) khi Primary chưa sẵn sàng
+        long currentDelay = initialDelayMs;
+
+        for (int attempt = 1; attempt <= maxRetries; attempt++) {
+            System.out.println("======================================================================");
+            if (attempt > 1) {
+                System.out.printf(ConsoleColor.yellow("[CATCH-UP-RETRY] Thu lai lan %d/%d (Cho %d ms truoc do)...%n"),
+                        attempt, maxRetries, currentDelay / 2);
+            }
+
+            // Thực thi một chu trình bắt tay Anti-Entropy tới Primary
+            boolean success = executeCatchUpOnce();
+            if (success) {
+                return true;
+            }
+
+            if (attempt < maxRetries) {
+                System.out.printf(ConsoleColor.yellow("[CATCH-UP-BACKOFF] Primary tam thoi chua phan hoi. Thu lai sau %d ms (Exponential Backoff)...%n"),
+                        currentDelay);
+                try {
+                    Thread.sleep(currentDelay);
+                } catch (InterruptedException ignored) {}
+                currentDelay *= 2; // Nhân đôi khoảng nghỉ để tránh bão request vào Primary
+            }
+        }
+
+        System.err.println(ConsoleColor.red(String.format("[CATCH-UP-GIVEUP] Da thu het %d lan nhung khong the dong bo voi Primary.", maxRetries)));
+        System.out.println("======================================================================");
+        notifyState("ONLINE");
+        return false;
+    }
+
+    /**
+     * Thực hiện một lượt Catch-Up đơn lẻ tới Primary Node
+     */
+    private boolean executeCatchUpOnce() {
+        // Bước 1: Đọc version cục bộ trên đĩa (Checkpoint trước khi crash)
+        long localVersion = localStorage.getCurrentVersion();
+        System.out.printf(ConsoleColor.cyan("[CATCH-UP] [START] Node '%s' bat dau Anti-Entropy Catch-Up voi Primary (%s)%n"),
+                replicaId, primaryUrl);
+        System.out.printf("[CATCH-UP] Trang thai tren dia hien tai: version = %s (Tong keys: %d)%n",
+                ConsoleColor.bold("v" + localVersion), localStorage.getActiveKeysCount());
+
+        // Chuyển trạng thái Replica sang CATCHING_UP để hiển thị trên Monitor
         notifyState("CATCHING_UP");
 
         try {
-            // Gửi yêu cầu xin bù dữ liệu tới Primary qua HTTP POST /api/catchup
+            // Bước 2: Gửi gói tin CatchUpRequest(replicaId, fromVersion) tới Primary qua HTTP POST /api/catchup
             URL url = URI.create(primaryUrl + "/api/catchup").toURL();
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
@@ -89,6 +134,7 @@ public class CatchUpEngine {
             conn.setReadTimeout(5000);
             conn.setDoOutput(true);
 
+            // fromVersion = checkpoint cục bộ; Primary sẽ trích xuất các bản ghi có version > fromVersion
             CatchUpRequest req = new CatchUpRequest(replicaId, localVersion);
             String reqBody = gson.toJson(req);
 
@@ -99,12 +145,11 @@ public class CatchUpEngine {
 
             int responseCode = conn.getResponseCode();
             if (responseCode != 200) {
-                System.err.printf("[CATCH-UP-ERROR] Primary tra ve ma loi HTTP: %d%n", responseCode);
-                notifyState("ONLINE");
+                System.err.printf(ConsoleColor.red("[CATCH-UP-ERROR] Primary tra ve ma HTTP loi: %d%n"), responseCode);
                 return false;
             }
 
-            // Đọc kết quả từ Primary
+            // Bước 3: Giải mã CatchUpResponse chứa danh sách Delta Updates bị lỡ từ WAL của Primary
             StringBuilder responseBuilder = new StringBuilder();
             try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
@@ -116,17 +161,17 @@ public class CatchUpEngine {
             CatchUpResponse resp = gson.fromJson(responseBuilder.toString(), CatchUpResponse.class);
             if (resp == null || !resp.isSuccess()) {
                 String msg = (resp != null) ? resp.getMessage() : "Response null";
-                System.err.printf("[CATCH-UP-WARN] Primary thong bao khong the sync: %s%n", msg);
-                notifyState("ONLINE");
+                System.err.printf(ConsoleColor.red("[CATCH-UP-WARN] Primary thong bao khong the sync: %s%n"), msg);
                 return false;
             }
 
             List<KeyValueRecord> missingRecords = resp.getMissingRecords();
             long remoteTargetVersion = resp.getToVersion();
 
+            // Trường hợp không có bản ghi lệch -> Node đã đạt đồng bộ với Primary
             if (missingRecords == null || missingRecords.isEmpty()) {
                 if (remoteTargetVersion <= localVersion) {
-                    System.out.printf("[CATCH-UP-DONE] Node da o trang thai moi nhat (v%d). Khong co ban ghi nao bi thieu!%n",
+                    System.out.printf(ConsoleColor.green("[CATCH-UP-DONE] Node da o trang thai moi nhat (v%d). Khong co ban ghi nao bi thieu!%n"),
                             localVersion);
                 } else {
                     System.out.printf("[CATCH-UP-INFO] Primary o v%d nhung khong co ban ghi lech.%n", remoteTargetVersion);
@@ -136,32 +181,32 @@ public class CatchUpEngine {
                 return true;
             }
 
-            // Có bản ghi bị thiếu -> Tiến hành Replay Delta Updates
-            System.out.printf("[CATCH-UP] [DETECTED GAP] Phat hien lech du lieu!%n");
-            System.out.printf("           - Local Version : v%d%n", localVersion);
-            System.out.printf("           - Primary Target: v%d%n", remoteTargetVersion);
-            System.out.printf("           - So ban ghi bu : %d ban ghi%n", missingRecords.size());
+            // Bước 4: Phát hiện khoảng trống dữ liệu (Delta Gap) -> Tiến hành Replay tuần tự theo version
+            System.out.println(ConsoleColor.yellow("----------------------------------------------------------------------"));
+            System.out.printf(ConsoleColor.yellow("[CATCH-UP] [GAP DETECTED] Phat hien lech du lieu sau Crash!%n"));
+            System.out.printf("           - Local Checkpoint: %s%n", ConsoleColor.bold("v" + localVersion));
+            System.out.printf("           - Primary Target  : %s%n", ConsoleColor.bold("v" + remoteTargetVersion));
+            System.out.printf("           - So ban ghi bu   : %s ban ghi%n", ConsoleColor.bold(String.valueOf(missingRecords.size())));
 
             for (KeyValueRecord r : missingRecords) {
-                System.out.printf("           -> Replaying: key='%s', val='%s', v%d%n",
-                        r.getKey(), r.getValue(), r.getVersion());
+                System.out.printf("           " + ConsoleColor.cyan("-> Replaying Log:") + " key='%s', val='%s', v=%d (isDeleted=%s)%n",
+                        r.getKey(), r.getValue(), r.getVersion(), r.isDeleted());
             }
 
-            // Ghi batch vào đĩa cứng
+            // Bước 5: Nạp lô bản ghi vào LocalStorage (ghi WAL + cập nhật Snapshot nguyên tử) và chuyển trạng thái SYNCHRONIZED
             int applied = localStorage.applyBatch(missingRecords);
 
             long updatedVersion = localStorage.getCurrentVersion();
-            System.out.printf("[CATCH-UP] [SUCCESS] Da bu thanh cong %d ban ghi! Version hien tai da dat: v%d%n",
-                    applied, updatedVersion);
-            System.out.printf("[CATCH-UP] Trang thai Node '%s': [SYNCHRONIZED]%n", replicaId);
+            System.out.println(ConsoleColor.yellow("----------------------------------------------------------------------"));
+            System.out.printf(ConsoleColor.green("[CATCH-UP] [SUCCESS] Da bu thanh cong %d ban ghi! Version hien tai da dat: %s%n"),
+                    applied, ConsoleColor.bold("v" + updatedVersion));
+            System.out.printf(ConsoleColor.green("[CATCH-UP] Trang thai Node '%s': [SYNCHRONIZED]%n"), replicaId);
             System.out.println("======================================================================");
 
             notifyState("SYNCHRONIZED");
             return true;
         } catch (Exception e) {
-            System.err.printf("[CATCH-UP-ERROR] Khong the ket noi den Primary tai %s: %s%n", primaryUrl, e.getMessage());
-            notifyState("ONLINE");
-            System.out.println("======================================================================");
+            System.err.printf(ConsoleColor.red("[CATCH-UP-ERROR] Khong the ket noi den Primary tai %s: %s%n"), primaryUrl, e.getMessage());
             return false;
         }
     }
@@ -173,11 +218,9 @@ public class CatchUpEngine {
         scheduler.scheduleWithFixedDelay(() -> {
             try {
                 performCatchUp();
-            } catch (Exception e) {
-                // Log silently
-            }
+            } catch (Exception ignored) {}
         }, intervalSeconds, intervalSeconds, TimeUnit.SECONDS);
-        System.out.printf("[CATCH-UP] Da khoi chay Anti-Entropy Sync ngam moi %d giay.%n", intervalSeconds);
+        System.out.printf(ConsoleColor.cyan("[CATCH-UP] Da khoi chay Anti-Entropy Sync ngam moi %d giay.%n"), intervalSeconds);
     }
 
     public void stop() {

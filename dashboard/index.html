@@ -373,10 +373,10 @@
     <header>
       <div class="header-title">
         <h1>Cụm Phân Tán Replicated Key-Value Store</h1>
-        <p>Kiến trúc Master-Backup | Đánh số Version tăng đơn điệu | Phục hồi Catch-Up Recovery</p>
+        <p>Kiến trúc Primary-Backup | Monotonic Version Counter | Anti-Entropy Catch-Up Recovery</p>
       </div>
       <div class="badge-role">
-        👤 BẠN 2: HẢO — BACKUP & CATCH-UP RECOVERY
+        TRACK C — CLUSTER MONITOR &amp; RECOVERY CONSOLE
       </div>
     </header>
 
@@ -402,9 +402,9 @@
           </div>
         </div>
         <div class="node-actions">
-          <button class="btn-primary" onclick="writeSampleKey()">+ Ghi 1 Key Test</button>
-          <button onclick="writeBatchKeys(5)">+ Ghi 5 Keys Liên Tục</button>
-          <button class="btn-danger" onclick="clearPrimary()">Reset v0</button>
+          <button class="btn-primary" onclick="writeSampleKey()">+ Ghi 1 Key (PUT)</button>
+          <button onclick="writeBatchKeys(5)">+ Ghi 5 Keys (Batch)</button>
+          <button class="btn-danger" onclick="clearPrimary()">Reset Cụm (v0)</button>
         </div>
       </div>
 
@@ -412,7 +412,7 @@
       <div class="card backup-card" id="card-backup-1">
         <div class="card-header">
           <div class="card-title">
-            <span>🛡️ Backup 1</span>
+            <span>🛡️ Backup Replica 1</span>
             <span class="card-port">Port 8002</span>
           </div>
           <span class="status-pill status-offline" id="status-backup-1">OFFLINE</span>
@@ -428,9 +428,9 @@
           </div>
         </div>
         <div class="node-actions">
-          <button class="btn-warning" onclick="triggerCatchUp(8002)">⚡ Catch-Up Ngay</button>
-          <button onclick="toggleLag(8002, 3000)">⏱️ Bật Lag 3s (Test Đọc)</button>
-          <button onclick="toggleLag(8002, 0)">⚡ Tắt Lag (0ms)</button>
+          <button class="btn-warning" onclick="triggerCatchUp(8002)">⚡ Thực Thi Catch-Up</button>
+          <button onclick="toggleLag(8002, 3000)">⏱️ Giả Lập Độ Trễ (3000ms)</button>
+          <button onclick="toggleLag(8002, 0)">⚡ Xóa Độ Trễ (0ms)</button>
         </div>
       </div>
 
@@ -438,7 +438,7 @@
       <div class="card backup-card" id="card-backup-2">
         <div class="card-header">
           <div class="card-title">
-            <span>🛡️ Backup 2 (Demo Hảo)</span>
+            <span>🛡️ Backup Replica 2</span>
             <span class="card-port">Port 8003</span>
           </div>
           <span class="status-pill status-offline" id="status-backup-2">OFFLINE</span>
@@ -454,27 +454,24 @@
           </div>
         </div>
         <div class="node-actions">
-          <button class="btn-warning" onclick="triggerCatchUp(8003)">⚡ Catch-Up Ngay</button>
-          <button class="btn-danger" onclick="simulateCrash(8003)">💥 Giả Lập Sập Node</button>
+          <button class="btn-warning" onclick="triggerCatchUp(8003)">⚡ Thực Thi Catch-Up</button>
+          <button class="btn-danger" onclick="simulateCrash(8003)">💥 Mô Phỏng Crash Node</button>
         </div>
       </div>
     </div>
 
-    <!-- Live Demo Script Controls -->
+    <!-- Live Scenario Controls -->
     <div class="control-panel">
-      <h2>🎯 Kịch Bản Demo Cho Thầy Xem (Từng Bước)</h2>
+      <h2>⚙️ Kiểm Thử Kịch Bản Chịu Lỗi &amp; Phục Hồi (Crash &amp; Catch-Up Recovery)</h2>
       <div class="scenario-buttons">
         <button class="scenario-btn btn-primary" onclick="demoStep1()">
-          Bước 1: Ghi 5 Keys (v1 -> v5) Cụm Đồng Bộ
+          1. Ghi 5 Bản Ghi Ban Đầu (v1 → v5)
         </button>
         <button class="scenario-btn btn-danger" onclick="demoStep2()">
-          Bước 2: Tắt Sập Backup 2 (Giữ ở v5)
+          2. Mô Phỏng Sự Cố Backup 2 (v5)
         </button>
         <button class="scenario-btn btn-warning" onclick="demoStep3()">
-          Bước 3: Primary Ghi Tiếp 5 Keys (Lên v10)
-        </button>
-        <button class="scenario-btn btn-primary" onclick="demoStep4()">
-          Bước 4: Bật Lại Backup 2 -> Tự Động Catch-Up v10
+          3. Primary Ghi Tiếp 5 Bản Ghi (v6 → v10)
         </button>
       </div>
     </div>
@@ -651,7 +648,7 @@
     }
 
     async function clearPrimary() {
-      if (confirm('Bạn có chắc muốn reset toàn bộ cụm về v0?')) {
+      if (confirm('Xác nhận đặt lại toàn bộ dữ liệu cụm về v0?')) {
         await fetch('http://localhost:8001/api/clear', { method: 'POST' });
         try { await fetch('http://localhost:8002/api/admin/clear', { method: 'POST' }); } catch(e){}
         try { await fetch('http://localhost:8003/api/admin/clear', { method: 'POST' }); } catch(e){}
@@ -695,31 +692,26 @@
     }
 
     // ==========================================
-    // Guided Demo Scenario Steps
+    // Fault-Tolerance & Recovery Scenario Steps
     // ==========================================
 
     async function demoStep1() {
-      log('>>> [DEMO BƯỚC 1]: Đang ghi 5 keys (v1 -> v5) vào Primary...');
+      log('>>> [STEP 1] Đang ghi 5 bản ghi (v1 -> v5) vào Primary Node...');
       await writeBatchKeys(5);
-      log('>>> [DEMO BƯỚC 1 HOÀN TẤT]: Hãy chỉ cho Thầy thấy Primary, Backup 1 và Backup 2 đều đang ở v5!');
+      log('>>> [STEP 1 COMPLETE] Primary, Backup Replica 1 và Backup Replica 2 đã đồng bộ tại v5.');
     }
 
     async function demoStep2() {
-      log('>>> [DEMO BƯỚC 2]: Giả lập tắt Backup 2 đột ngột...');
+      log('>>> [STEP 2] Kích hoạt mô phỏng sự cố dừng đột ngột Backup Replica 2...');
       await simulateCrash(8003);
-      log('>>> [DEMO BƯỚC 2 HOÀN TẤT]: Backup 2 hiện đang OFFLINE ở v5!');
+      log('>>> [STEP 2 COMPLETE] Backup Replica 2 đã chuyển trạng thái OFFLINE tại checkpoint v5.');
     }
 
     async function demoStep3() {
-      log('>>> [DEMO BƯỚC 3]: Trong lúc Backup 2 đang sập, Primary ghi tiếp 5 keys (v6 -> v10)...');
+      log('>>> [STEP 3] Backup Replica 2 đang offline — Primary tiếp tục ghi 5 bản ghi mới (v6 -> v10)...');
       await writeBatchKeys(5);
-      log('>>> [DEMO BƯỚC 3 HOÀN TẤT]: Primary đã lên v10! Backup 2 vẫn bị kẹt ở v5!');
-    }
-
-    async function demoStep4() {
-      log('>>> [DEMO BƯỚC 4]: Hãy bật lại Backup 2 trong terminal bằng lệnh:');
-      log('    mvn exec:java -Dexec.mainClass="com.phantan.backup.BackupServer" -Dexec.args="8003 backup-2 http://localhost:8001"');
-      log('    Sau khi bật lại, Backup 2 sẽ tự động Catch-Up từ v6 đến v10 và đồng bộ hoàn chỉnh!');
+      log('>>> [STEP 3 COMPLETE] Primary đạt v10; Backup Replica 2 hiện đang thiếu 5 bản ghi (checkpoint v5).');
+      log('>>> [NEXT] Khởi động lại Backup Replica 2 trên Terminal (mvn -Pbackup2 exec:java) để tự động Catch-Up lên v10.');
     }
   </script>
 </body>

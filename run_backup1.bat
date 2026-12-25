@@ -1,4 +1,5 @@
 @echo off
+cd /d "%~dp0"
 title BACKUP REPLICA 1 (PORT 8002)
 color 0A
 echo ======================================================================
