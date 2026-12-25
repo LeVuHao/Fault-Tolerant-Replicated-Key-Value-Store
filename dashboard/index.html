@@ -403,7 +403,9 @@
         </div>
         <div class="node-actions">
           <button class="btn-primary" onclick="writeSampleKey()">+ Ghi 1 Key (PUT)</button>
-          <button onclick="writeBatchKeys(5)">+ Ghi 5 Keys (Batch)</button>
+          <button class="btn-danger" onclick="deleteLastKey()">- Xóa Key (DELETE)</button>
+          <button onclick="setReplicationMode('SYNC')">Mode: SYNC</button>
+          <button onclick="setReplicationMode('ASYNC')">Mode: ASYNC</button>
           <button class="btn-danger" onclick="clearPrimary()">Reset Cụm (v0)</button>
         </div>
       </div>
@@ -535,7 +537,8 @@
         if (resp.ok) {
           const data = await resp.json();
           const statusEl = document.getElementById(`status-${cardPrefix}`);
-          statusEl.textContent = data.state || 'ONLINE';
+          const modeLabel = (data.replication && data.replication.mode) ? ` (${data.replication.mode})` : '';
+          statusEl.textContent = (data.state || 'ONLINE') + modeLabel;
           statusEl.className = 'status-pill status-' + (data.state ? data.state.toLowerCase() : 'online');
           
           document.getElementById(`version-${cardPrefix}`).textContent = 'v' + data.currentVersion;
@@ -594,7 +597,7 @@
                 <tr>
                   <td><span class="badge-v">v${r.version}</span></td>
                   <td><strong>${r.key}</strong></td>
-                  <td>${r.value}</td>
+                  <td>${r.isDeleted ? '<span style="color:#ef4444">DELETED</span>' : r.value}</td>
                 </tr>
               `;
             }).join('');
@@ -621,6 +624,8 @@
     // Interactive Actions
     // ==========================================
 
+    let lastWrittenKey = null;
+
     async function writeSampleKey() {
       writeCounter++;
       const key = `user:${100 + writeCounter}`;
@@ -632,10 +637,48 @@
           body: JSON.stringify({ key: key, value: val })
         });
         const data = await res.json();
-        log(`[PRIMARY] Ghi thành công key='${data.key}' => value='${data.value}' (v${data.version})`);
+        if (res.ok && data.success !== false) {
+          lastWrittenKey = data.key;
+          const modeInfo = data.replicationMode ? ` | mode=${data.replicationMode}` : '';
+          const latInfo = (data.latencyMs !== undefined) ? ` | ${data.latencyMs}ms` : '';
+          log(`[PRIMARY] PUT thành công key='${data.key}' => value='${data.value}' (v${data.version}${modeInfo}${latInfo})`);
+        } else {
+          log(`[PRIMARY-WARN] HTTP ${res.status}: ${data.error || data.message || 'Lỗi ghi'} (v${data.version || '?'})`);
+        }
         refreshAll();
       } catch (e) {
         log(`[LỖI] Không thể kết nối tới Primary (Port 8001): ${e.message}`);
+      }
+    }
+
+    async function deleteLastKey() {
+      const targetKey = lastWrittenKey || `user:${100 + Math.max(1, writeCounter)}`;
+      try {
+        const res = await fetch('http://localhost:8001/api/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: targetKey })
+        });
+        const data = await res.json();
+        if (res.ok && data.success !== false) {
+          log(`[PRIMARY] DELETE (Tombstone) key='${data.key}' (v${data.version})`);
+        } else {
+          log(`[PRIMARY-WARN] DELETE HTTP ${res.status}: ${data.error || data.message}`);
+        }
+        refreshAll();
+      } catch (e) {
+        log(`[LỖI] Không thể xóa trên Primary: ${e.message}`);
+      }
+    }
+
+    async function setReplicationMode(mode) {
+      try {
+        const res = await fetch(`http://localhost:8001/api/mode?mode=${mode}`, { method: 'POST' });
+        const data = await res.json();
+        log(`[PRIMARY] Đã chuyển chế độ nhân bản sang: ${data.mode || mode}`);
+        refreshAll();
+      } catch (e) {
+        log(`[LỖI] Không thể đổi mode (Primary cần hỗ trợ /api/mode): ${e.message}`);
       }
     }
 

@@ -47,8 +47,31 @@
     </build>
 
     <profiles>
+        <!-- Student 1: PrimaryServer thật (cấu hình W=1 mặc định để vẫn ghi được khi demo 1 Backup sập) -->
         <profile>
             <id>primary</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>exec-maven-plugin</artifactId>
+                        <version>3.1.0</version>
+                        <configuration>
+                            <mainClass>com.phantan.primary.PrimaryServer</mainClass>
+                            <systemProperties>
+                                <systemProperty>
+                                    <key>kv.writeQuorum</key>
+                                    <value>1</value>
+                                </systemProperty>
+                            </systemProperties>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!-- MockPrimaryServer: dùng cho test độc lập Backup Node -->
+        <profile>
+            <id>mock-primary</id>
             <build>
                 <plugins>
                     <plugin>
@@ -65,6 +88,7 @@
                 </plugins>
             </build>
         </profile>
+        <!-- Student 2: Backup Replica 1 & 2 -->
         <profile>
             <id>backup1</id>
             <build>
@@ -99,6 +123,40 @@
                                 <argument>8003</argument>
                                 <argument>backup-2</argument>
                                 <argument>http://localhost:8001</argument>
+                            </arguments>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!-- Student 3: Smart Client Proxy Demo (5 kịch bản tự động & chế độ live trên cụm 8001-8003) -->
+        <profile>
+            <id>proxy</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>exec-maven-plugin</artifactId>
+                        <version>3.1.0</version>
+                        <configuration>
+                            <mainClass>com.phantan.client_proxy.ProxyDemoApp</mainClass>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <profile>
+            <id>proxy-live</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>exec-maven-plugin</artifactId>
+                        <version>3.1.0</version>
+                        <configuration>
+                            <mainClass>com.phantan.client_proxy.ProxyDemoApp</mainClass>
+                            <arguments>
+                                <argument>live</argument>
                             </arguments>
                         </configuration>
                     </plugin>
