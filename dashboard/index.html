@@ -467,13 +467,13 @@
       <h2>⚙️ Kiểm Thử Kịch Bản Chịu Lỗi &amp; Phục Hồi (Crash &amp; Catch-Up Recovery)</h2>
       <div class="scenario-buttons">
         <button class="scenario-btn btn-primary" onclick="demoStep1()">
-          1. Ghi 5 Bản Ghi Ban Đầu (v1 → v5)
+          1. Ghi 5 Bản Ghi Ban Đầu (+5 Keys)
         </button>
         <button class="scenario-btn btn-danger" onclick="demoStep2()">
-          2. Mô Phỏng Sự Cố Backup 2 (v5)
+          2. Mô Phỏng Sự Cố Backup 2 (Crash)
         </button>
         <button class="scenario-btn btn-warning" onclick="demoStep3()">
-          3. Primary Ghi Tiếp 5 Bản Ghi (v6 → v10)
+          3. Primary Ghi Tiếp 5 Bản Ghi (+5 Keys)
         </button>
       </div>
     </div>
@@ -519,6 +519,7 @@
 
   <script>
     let writeCounter = 0;
+    let backup2CheckpointVersion = null;
 
     function log(msg) {
       const consoleBox = document.getElementById('console-logs');
@@ -543,6 +544,12 @@
           
           document.getElementById(`version-${cardPrefix}`).textContent = 'v' + data.currentVersion;
           document.getElementById(`keys-${cardPrefix}`).textContent = data.totalKeys;
+          if (cardPrefix === 'primary' && typeof data.currentVersion === 'number' && data.currentVersion > writeCounter) {
+            writeCounter = data.currentVersion;
+          }
+          if (cardPrefix === 'backup-2' && typeof data.currentVersion === 'number') {
+            backup2CheckpointVersion = data.currentVersion;
+          }
           return data;
         }
       } catch (e) {
@@ -589,7 +596,7 @@
           const data = await res.json();
           const tbody = document.getElementById(tbodyId);
           const records = data.records || {};
-          const keys = Object.keys(records);
+          const keys = Object.keys(records).sort((a, b) => (records[b].version || 0) - (records[a].version || 0));
           if (keys.length > 0) {
             tbody.innerHTML = keys.map(k => {
               const r = records[k];
@@ -696,6 +703,7 @@
         try { await fetch('http://localhost:8002/api/admin/clear', { method: 'POST' }); } catch(e){}
         try { await fetch('http://localhost:8003/api/admin/clear', { method: 'POST' }); } catch(e){}
         writeCounter = 0;
+        backup2CheckpointVersion = 0;
         log('Đã reset toàn bộ cụm về v0.');
         refreshAll();
       }
@@ -739,22 +747,30 @@
     // ==========================================
 
     async function demoStep1() {
-      log('>>> [STEP 1] Đang ghi 5 bản ghi (v1 -> v5) vào Primary Node...');
+      log('>>> [STEP 1] Đang ghi thêm 5 bản ghi vào Primary Node...');
       await writeBatchKeys(5);
-      log('>>> [STEP 1 COMPLETE] Primary, Backup Replica 1 và Backup Replica 2 đã đồng bộ tại v5.');
+      await refreshAll();
+      const primaryV = document.getElementById('version-primary').textContent;
+      log(`>>> [STEP 1 COMPLETE] Primary hiện đạt ${primaryV}; các Backup đang online đã đồng bộ tại ${primaryV}.`);
     }
 
     async function demoStep2() {
+      const checkpointText = (backup2CheckpointVersion !== null) ? ` (checkpoint cuối: v${backup2CheckpointVersion})` : '';
       log('>>> [STEP 2] Kích hoạt mô phỏng sự cố dừng đột ngột Backup Replica 2...');
       await simulateCrash(8003);
-      log('>>> [STEP 2 COMPLETE] Backup Replica 2 đã chuyển trạng thái OFFLINE tại checkpoint v5.');
+      log(`>>> [STEP 2 COMPLETE] Backup Replica 2 đã chuyển trạng thái OFFLINE${checkpointText}.`);
     }
 
     async function demoStep3() {
-      log('>>> [STEP 3] Backup Replica 2 đang offline — Primary tiếp tục ghi 5 bản ghi mới (v6 -> v10)...');
+      log('>>> [STEP 3] Backup Replica 2 đang offline — Primary tiếp tục ghi thêm 5 bản ghi mới...');
       await writeBatchKeys(5);
-      log('>>> [STEP 3 COMPLETE] Primary đạt v10; Backup Replica 2 hiện đang thiếu 5 bản ghi (checkpoint v5).');
-      log('>>> [NEXT] Khởi động lại Backup Replica 2 trên Terminal (mvn -Pbackup2 exec:java) để tự động Catch-Up lên v10.');
+      await refreshAll();
+      const primaryV = document.getElementById('version-primary').textContent;
+      const b2Status = (backup2CheckpointVersion !== null)
+        ? `Backup Replica 2 đang dừng ở checkpoint v${backup2CheckpointVersion}`
+        : 'Backup Replica 2 vẫn đang OFFLINE';
+      log(`>>> [STEP 3 COMPLETE] Primary hiện đạt ${primaryV}; ${b2Status}.`);
+      log('>>> [NEXT] Khởi động lại Backup Replica 2 trên Terminal (mvn -Pbackup2 exec:java) để tự động Catch-Up và đồng bộ dữ liệu theo Primary.');
     }
   </script>
 </body>
